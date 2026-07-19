@@ -1,5 +1,7 @@
 import os
 import sys
+import json
+import time
 from dotenv import load_dotenv
 import shutil
 
@@ -40,6 +42,23 @@ reference_wav_name = ""
 prompt_len = 3  # in seconds
 ce_dit_difference = 2.0  # 2 seconds
 fp16 = False
+
+def print_tensor_diagnostic(label, tensor):
+    if os.environ.get("PROJECTAI3_SEED_VC_TRACE_TENSORS") != "1":
+        return
+    values = tensor.detach().float().reshape(-1)
+    if values.numel() == 0:
+        print(f"DIAG {label}: empty", flush=True)
+        return
+    peak = values.abs().max().item()
+    rms = torch.sqrt(torch.mean(values * values)).item()
+    active = (values.abs() >= 1e-4).float().mean().item()
+    print(
+        f"DIAG {label}: shape={tuple(tensor.shape)} dtype={tensor.dtype} "
+        f"peak={peak:.6f} rms={rms:.6f} active={active:.6f}",
+        flush=True,
+    )
+
 @torch.no_grad()
 def custom_infer(model_set,
                  reference_wav,
@@ -105,6 +124,8 @@ def custom_infer(model_set,
 
     start_event.record()
     S_alt = semantic_fn(converted_waves_16k.unsqueeze(0))
+    print_tensor_diagnostic("semantic-input", converted_waves_16k)
+    print_tensor_diagnostic("semantic-output", S_alt)
     end_event.record()
     if device.type == "mps":
         torch.mps.synchronize()  # MPS - Wait for the events to be recorded!
@@ -133,10 +154,15 @@ def custom_infer(model_set,
         )
         vc_target = vc_target[:, :, mel2.size(-1) :]
         print(f"vc_target.shape: {vc_target.shape}")
-        vc_wave = vocoder_fn(vc_target).squeeze()
+        print_tensor_diagnostic("vc-target", vc_target)
+        # Match the offline inference path. The realtime model may run under
+        # autocast, while the vocoder expects a full precision mel tensor.
+        vc_wave = vocoder_fn(vc_target.float()).squeeze()
+        print_tensor_diagnostic("vocoder-wave", vc_wave)
     output_len = return_length * sr // 50
     tail_len = skip_tail * sr // 50
     output = vc_wave[-output_len - tail_len: -tail_len]
+    print_tensor_diagnostic("vocoder-slice", output)
 
     return output
 
@@ -343,7 +369,9 @@ class Config:
 if __name__ == "__main__":
     import json
     import multiprocessing
+    import queue
     import re
+    import socket
     import threading
     import time
     import traceback
@@ -384,6 +412,7 @@ if __name__ == "__main__":
 
     class GUI:
         def __init__(self, args) -> None:
+            self.args = args
             self.gui_config = GUIConfig()
             self.config = Config()
             self.function = "vc"
@@ -394,6 +423,18 @@ if __name__ == "__main__":
             self.input_devices_indices = None
             self.output_devices_indices = None
             self.stream = None
+            self.input_stream = None
+            self.output_stream = None
+            self.output_queue = queue.Queue(maxsize=4)
+            self.direct_server = None
+            self.direct_thread = None
+            self.output_limiter_gain = 1.0
+            self.diagnostic_armed = False
+            self.diagnostic_active = False
+            self.diagnostic_target_frames = 0
+            self.diagnostic_input_chunks = []
+            self.diagnostic_infer_chunks = []
+            self.diagnostic_output_chunks = []
             self.model_set = load_models(args)
             from funasr import AutoModel
             self.vad_model = AutoModel(model="fsmn-vad", model_revision="v2.0.4")
@@ -685,7 +726,103 @@ if __name__ == "__main__":
                 ],
             ]
             self.window = sg.Window("Seed-VC - GUI", layout=layout, finalize=True)
+            if self.args.hidden:
+                self.window.hide()
+            if self.args.auto_start:
+                if self.set_values(data) is not True:
+                    raise RuntimeError("Seed-VC automatic configuration is invalid")
+                printt("cuda_is_available: %s", torch.cuda.is_available())
+                self.start_vc()
+                self.write_ready_status("ready")
             self.event_handler()
+
+        def write_ready_status(self, status):
+            if not self.args.ready_file:
+                return
+            ready_file = os.path.abspath(self.args.ready_file)
+            os.makedirs(os.path.dirname(ready_file), exist_ok=True)
+            payload = {
+                "status": status,
+                "pid": os.getpid(),
+                "inputDevice": self.gui_config.sg_input_device,
+                "outputDevice": self.gui_config.sg_output_device,
+                "sampleRate": self.gui_config.samplerate,
+                "diffusionSteps": self.gui_config.diffusion_steps,
+                "directPort": self.args.direct_port,
+                "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            }
+            temporary = ready_file + ".tmp"
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=True, indent=2)
+            os.replace(temporary, ready_file)
+
+        def arm_audio_diagnostics(self):
+            diagnostic_dir = os.environ.get("PROJECTAI3_SEED_VC_DIAGNOSTIC_DIR", "").strip()
+            if not diagnostic_dir:
+                return
+            duration = max(
+                2.0,
+                min(30.0, float(os.environ.get("PROJECTAI3_SEED_VC_DIAGNOSTIC_SECONDS", "10"))),
+            )
+            self.diagnostic_dir = os.path.abspath(diagnostic_dir)
+            os.makedirs(self.diagnostic_dir, exist_ok=True)
+            self.diagnostic_target_frames = int(duration * self.gui_config.samplerate)
+            self.diagnostic_input_chunks = []
+            self.diagnostic_infer_chunks = []
+            self.diagnostic_output_chunks = []
+            self.diagnostic_active = False
+            self.diagnostic_armed = True
+            print(
+                f"Audio diagnostics armed for {duration:.1f}s after speech is detected",
+                flush=True,
+            )
+
+        def capture_audio_diagnostic(self, input_wav, infer_wav, output_wav):
+            if not self.diagnostic_armed:
+                return
+            if not self.diagnostic_active:
+                if float(np.max(np.abs(input_wav))) < 0.01:
+                    return
+                self.diagnostic_active = True
+                print("Audio diagnostics recording started", flush=True)
+            self.diagnostic_input_chunks.append(np.asarray(input_wav, dtype=np.float32).copy())
+            self.diagnostic_infer_chunks.append(np.asarray(infer_wav, dtype=np.float32).copy())
+            self.diagnostic_output_chunks.append(np.asarray(output_wav, dtype=np.float32).copy())
+            captured_frames = sum(chunk.size for chunk in self.diagnostic_input_chunks)
+            if captured_frames < self.diagnostic_target_frames:
+                return
+            self.diagnostic_armed = False
+            input_chunks = self.diagnostic_input_chunks
+            infer_chunks = self.diagnostic_infer_chunks
+            output_chunks = self.diagnostic_output_chunks
+            self.diagnostic_input_chunks = []
+            self.diagnostic_infer_chunks = []
+            self.diagnostic_output_chunks = []
+
+            def write_diagnostics():
+                from scipy.io import wavfile
+
+                input_capture = np.concatenate(input_chunks)[: self.diagnostic_target_frames]
+                infer_capture = np.concatenate(infer_chunks)[: self.diagnostic_target_frames]
+                output_capture = np.concatenate(output_chunks)[: self.diagnostic_target_frames]
+                wavfile.write(
+                    os.path.join(self.diagnostic_dir, "seed-input.wav"),
+                    self.gui_config.samplerate,
+                    input_capture,
+                )
+                wavfile.write(
+                    os.path.join(self.diagnostic_dir, "seed-pre-sola.wav"),
+                    self.gui_config.samplerate,
+                    infer_capture,
+                )
+                wavfile.write(
+                    os.path.join(self.diagnostic_dir, "seed-output.wav"),
+                    self.gui_config.samplerate,
+                    output_capture,
+                )
+                print("Audio diagnostics recording complete", flush=True)
+
+            threading.Thread(target=write_diagnostics, daemon=True).start()
 
         def event_handler(self):
             global flag_vc
@@ -778,7 +915,8 @@ if __name__ == "__main__":
             if pattern.findall(values["reference_audio_path"]):
                 sg.popup("audio file path contains non-ascii characters")
                 return False
-            self.set_devices(values["sg_input_device"], values["sg_output_device"])
+            if not self.args.direct_port:
+                self.set_devices(values["sg_input_device"], values["sg_output_device"])
             self.gui_config.sg_hostapi = values["sg_hostapi"]
             self.gui_config.sg_wasapi_exclusive = values["sg_wasapi_exclusive"]
             self.gui_config.sg_input_device = values["sg_input_device"]
@@ -809,12 +947,16 @@ if __name__ == "__main__":
             self.reference_wav, _ = librosa.load(
                 self.gui_config.reference_audio_path, sr=self.model_set[-1]["sampling_rate"]
             )
-            self.gui_config.samplerate = (
-                self.model_set[-1]["sampling_rate"]
-                if self.gui_config.sr_type == "sr_model"
-                else self.get_device_samplerate()
-            )
-            self.gui_config.channels = self.get_device_channels()
+            if self.args.direct_port:
+                self.gui_config.samplerate = self.args.direct_sample_rate
+                self.gui_config.channels = 1
+            else:
+                self.gui_config.samplerate = (
+                    self.model_set[-1]["sampling_rate"]
+                    if self.gui_config.sr_type == "sr_model"
+                    else self.get_device_samplerate()
+                )
+                self.gui_config.channels = self.get_device_channels()
             self.zc = self.gui_config.samplerate // 50  # 44100 // 100 = 441
             self.block_frame = (
                 int(
@@ -906,23 +1048,60 @@ if __name__ == "__main__":
                 dtype=torch.float32,
             ).to(self.config.device)
             if self.model_set[-1]["sampling_rate"] != self.gui_config.samplerate:
-                self.resampler2 = tat.Resample(
-                    orig_freq=self.model_set[-1]["sampling_rate"],
-                    new_freq=self.gui_config.samplerate,
-                    dtype=torch.float32,
-                ).to(self.config.device)
+                self.resampler2 = (
+                    self.model_set[-1]["sampling_rate"],
+                    self.gui_config.samplerate,
+                )
             else:
                 self.resampler2 = None
             self.vad_cache = {}
             self.vad_chunk_size = min(500, 1000 * self.gui_config.block_time)
             self.vad_speech_detected = False
             self.set_speech_detected_false_at_end_flag = False
+            self.warm_up_vc()
             self.start_stream()
+
+        def warm_up_vc(self):
+            """Prime CUDA kernels and target-speaker conditioning without audible output."""
+            reference_16k = librosa.resample(
+                self.reference_wav,
+                orig_sr=self.model_set[-1]["sampling_rate"],
+                target_sr=16000,
+            )
+            reference_tensor = torch.from_numpy(reference_16k).to(
+                self.config.device, dtype=torch.float32
+            )
+            self.input_wav_res.zero_()
+            copy_length = min(reference_tensor.numel(), self.input_wav_res.numel())
+            self.input_wav_res[-copy_length:] = reference_tensor[-copy_length:]
+            custom_infer(
+                self.model_set,
+                self.reference_wav,
+                self.gui_config.reference_audio_path,
+                self.input_wav_res,
+                self.block_frame_16k,
+                self.skip_head,
+                self.skip_tail,
+                self.return_length,
+                int(self.gui_config.diffusion_steps),
+                self.gui_config.inference_cfg_rate,
+                self.gui_config.max_prompt_length,
+                self.gui_config.extra_time_ce - self.gui_config.extra_time,
+            )
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            self.input_wav_res.zero_()
+            print("Seed-VC warm-up complete")
 
         def start_stream(self):
             global flag_vc
             if not flag_vc:
                 flag_vc = True
+                if self.args.direct_port:
+                    self.arm_audio_diagnostics()
+                    self.output_queue = queue.Queue(maxsize=4)
+                    self.start_direct_pcm_server()
+                    return
                 if (
                     "WASAPI" in self.gui_config.sg_hostapi
                     and self.gui_config.sg_wasapi_exclusive
@@ -930,32 +1109,141 @@ if __name__ == "__main__":
                     extra_settings = sd.WasapiSettings(exclusive=True)
                 else:
                     extra_settings = None
-                self.stream = sd.Stream(
-                    callback=self.audio_callback,
+                self.arm_audio_diagnostics()
+                self.output_queue = queue.Queue(maxsize=4)
+                self.input_stream = sd.InputStream(
+                    device=sd.default.device[0],
+                    callback=self.input_audio_callback,
                     blocksize=self.block_frame,
                     samplerate=self.gui_config.samplerate,
                     channels=self.gui_config.channels,
                     dtype="float32",
                     extra_settings=extra_settings,
                 )
-                self.stream.start()
+                self.output_stream = sd.OutputStream(
+                    device=sd.default.device[1],
+                    callback=self.output_audio_callback,
+                    blocksize=self.block_frame,
+                    samplerate=self.gui_config.samplerate,
+                    channels=self.gui_config.channels,
+                    dtype="float32",
+                    extra_settings=extra_settings,
+                )
+                self.input_stream.start()
+                deadline = time.monotonic() + max(2.0, self.gui_config.block_time * 4)
+                while self.output_queue.empty() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.output_stream.start()
+                self.stream = self.output_stream
 
         def stop_stream(self):
             global flag_vc
             if flag_vc:
                 flag_vc = False
-                if self.stream is not None:
-                    self.stream.abort()
-                    self.stream.close()
-                    self.stream = None
+                for stream in (self.input_stream, self.output_stream):
+                    if stream is not None:
+                        stream.abort()
+                        stream.close()
+                self.input_stream = None
+                self.output_stream = None
+                self.stream = None
+                if self.direct_server is not None:
+                    self.direct_server.close()
+                    self.direct_server = None
+                self.write_ready_status("stopped")
 
-        def audio_callback(
-            self, indata: np.ndarray, outdata: np.ndarray, frames, times, status
-        ):
+        def reset_direct_utterance_state(self):
+            """Drop stale overlap/VAD state before converting a new spoken turn."""
+            with torch.no_grad():
+                self.input_wav.zero_()
+                self.input_wav_denoise.zero_()
+                self.input_wav_res.zero_()
+                self.sola_buffer.zero_()
+                self.nr_buffer.zero_()
+                self.output_buffer.zero_()
+            self.rms_buffer.fill(0)
+            self.vad_cache = {}
+            self.vad_speech_detected = False
+            self.set_speech_detected_false_at_end_flag = False
+            self.output_limiter_gain = 1.0
+            while True:
+                try:
+                    self.output_queue.get_nowait()
+                except queue.Empty:
+                    break
+
+        def start_direct_pcm_server(self):
+            self.direct_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.direct_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.direct_server.bind(("127.0.0.1", self.args.direct_port))
+            self.direct_server.listen(1)
+            self.direct_server.settimeout(1.0)
+
+            def serve():
+                block_bytes = self.block_frame * 2
+                print(
+                    f"Seed-VC direct PCM bridge listening on 127.0.0.1:{self.args.direct_port}",
+                    flush=True,
+                )
+                while flag_vc and self.direct_server is not None:
+                    try:
+                        connection, _ = self.direct_server.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    print("Seed-VC direct PCM client connected", flush=True)
+                    connection.settimeout(1.0)
+                    pending = bytearray()
+                    last_block_at = None
+                    try:
+                        while flag_vc:
+                            try:
+                                chunk = connection.recv(65536)
+                            except socket.timeout:
+                                continue
+                            if not chunk:
+                                break
+                            pending.extend(chunk)
+                            while len(pending) >= block_bytes:
+                                now = time.monotonic()
+                                idle_reset_seconds = max(1.2, self.gui_config.block_time * 2.4)
+                                if last_block_at is None or now - last_block_at >= idle_reset_seconds:
+                                    self.reset_direct_utterance_state()
+                                    print("Seed-VC direct utterance state reset", flush=True)
+                                last_block_at = now
+                                encoded = bytes(pending[:block_bytes])
+                                del pending[:block_bytes]
+                                mono = np.frombuffer(encoded, dtype="<i2").astype(np.float32) / 32768.0
+                                indata = mono.reshape(-1, 1)
+                                self.input_audio_callback(indata, self.block_frame, None, None)
+                                output = self.output_queue.get(
+                                    timeout=max(2.0, self.gui_config.block_time * 4)
+                                )
+                                filtered = np.clip(output[:, 0], -1.0, 1.0)
+                                pcm = np.round(filtered * 32767.0).astype("<i2").tobytes()
+                                connection.sendall(pcm)
+                    except (ConnectionError, OSError, queue.Empty) as error:
+                        print(
+                            f"Seed-VC direct PCM client ended: {error}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    finally:
+                        connection.close()
+                        print("Seed-VC direct PCM client disconnected", flush=True)
+
+            self.direct_thread = threading.Thread(target=serve, daemon=True)
+            self.direct_thread.start()
+
+        def input_audio_callback(self, indata: np.ndarray, frames, times, status):
             """
-            Audio block callback function
+            Process one input block without tying the VB-CABLE clock to the speaker clock.
             """
             global flag_vc
+            if status:
+                print(f"Audio input status: {status}", file=sys.stderr, flush=True)
+            outdata = np.zeros((frames, self.gui_config.channels), dtype=np.float32)
             print(indata.shape)
             start_time = time.perf_counter()
             indata = librosa.to_mono(indata.T)
@@ -1020,44 +1308,57 @@ if __name__ == "__main__":
             if self.function == "vc":
                 if self.gui_config.extra_time_ce - self.gui_config.extra_time < 0:
                     raise ValueError("Content encoder extra context must be greater than DiT extra context!")
-                if device.type == "mps":
-                    start_event = torch.mps.event.Event(enable_timing=True)
-                    end_event = torch.mps.event.Event(enable_timing=True)
-                    torch.mps.synchronize()
-                else:
-                    start_event = torch.cuda.Event(enable_timing=True)
-                    end_event = torch.cuda.Event(enable_timing=True)
-                    torch.cuda.synchronize()
-                start_event.record()
-                infer_wav = custom_infer(
-                    self.model_set,
-                    self.reference_wav,
-                    self.gui_config.reference_audio_path,
-                    self.input_wav_res,
-                    self.block_frame_16k,
-                    self.skip_head,
-                    self.skip_tail,
-                    self.return_length,
-                    int(self.gui_config.diffusion_steps),
-                    self.gui_config.inference_cfg_rate,
-                    self.gui_config.max_prompt_length,
-                    self.gui_config.extra_time_ce - self.gui_config.extra_time,
-                )
-                if self.resampler2 is not None:
-                    infer_wav = self.resampler2(infer_wav)
-                end_event.record()
-                if device.type == "mps":
-                    torch.mps.synchronize()  # MPS - Wait for the events to be recorded!
-                else:
-                    torch.cuda.synchronize()  # Wait for the events to be recorded!
-                elapsed_time_ms = start_event.elapsed_time(end_event)
-                print(f"Time taken for VC: {elapsed_time_ms}ms")
                 if not self.vad_speech_detected:
                     infer_wav = torch.zeros_like(self.input_wav[self.extra_frame :])
+                else:
+                    if device.type == "mps":
+                        start_event = torch.mps.event.Event(enable_timing=True)
+                        end_event = torch.mps.event.Event(enable_timing=True)
+                        torch.mps.synchronize()
+                    else:
+                        start_event = torch.cuda.Event(enable_timing=True)
+                        end_event = torch.cuda.Event(enable_timing=True)
+                        torch.cuda.synchronize()
+                    start_event.record()
+                    infer_wav = custom_infer(
+                        self.model_set,
+                        self.reference_wav,
+                        self.gui_config.reference_audio_path,
+                        self.input_wav_res,
+                        self.block_frame_16k,
+                        self.skip_head,
+                        self.skip_tail,
+                        self.return_length,
+                        int(self.gui_config.diffusion_steps),
+                        self.gui_config.inference_cfg_rate,
+                        self.gui_config.max_prompt_length,
+                        self.gui_config.extra_time_ce - self.gui_config.extra_time,
+                    )
+                    if self.resampler2 is not None:
+                        # The realtime torchaudio transform produced a sparse
+                        # impulse train on this Windows/PyTorch build. Use the
+                        # same stateless CPU path as the stable input resampler.
+                        orig_freq, new_freq = self.resampler2
+                        resampled = librosa.resample(
+                            infer_wav.detach().float().cpu().contiguous().numpy(),
+                            orig_sr=orig_freq,
+                            target_sr=new_freq,
+                        )
+                        infer_wav = torch.from_numpy(resampled).to(self.config.device)
+                    print_tensor_diagnostic("post-resampler", infer_wav)
+                    end_event.record()
+                    if device.type == "mps":
+                        torch.mps.synchronize()  # MPS - Wait for the events to be recorded!
+                    else:
+                        torch.cuda.synchronize()  # Wait for the events to be recorded!
+                    elapsed_time_ms = start_event.elapsed_time(end_event)
+                    print(f"Time taken for VC: {elapsed_time_ms}ms")
             elif self.gui_config.I_noise_reduce:
                 infer_wav = self.input_wav_denoise[self.extra_frame :].clone()
             else:
                 infer_wav = self.input_wav[self.extra_frame :].clone()
+
+            diagnostic_infer_wav = infer_wav[: self.block_frame].detach().cpu().numpy()
 
             # SOLA algorithm from https://github.com/yxlllc/DDSP-SVC
             conv_input = infer_wav[
@@ -1094,13 +1395,33 @@ if __name__ == "__main__":
             self.sola_buffer[:] = infer_wav[
                 self.block_frame : self.block_frame + self.sola_buffer_frame
             ]
+            output_wav = torch.nan_to_num(
+                infer_wav[: self.block_frame], nan=0.0, posinf=0.0, neginf=0.0
+            )
+            output_peak = float(output_wav.abs().max().item()) if output_wav.numel() else 0.0
+            target_gain = min(1.0, 0.94 / output_peak) if output_peak > 0 else 1.0
+            if target_gain < self.output_limiter_gain:
+                self.output_limiter_gain = target_gain
+            else:
+                self.output_limiter_gain += (target_gain - self.output_limiter_gain) * 0.08
+            output_wav = output_wav * self.output_limiter_gain
+            diagnostic_output = output_wav.detach().cpu().numpy()
             outdata[:] = (
-                infer_wav[: self.block_frame]
+                output_wav
                 .repeat(self.gui_config.channels, 1)
                 .t()
                 .cpu()
                 .numpy()
             )
+            self.capture_audio_diagnostic(indata, diagnostic_infer_wav, diagnostic_output)
+            try:
+                self.output_queue.put_nowait(outdata.copy())
+            except queue.Full:
+                try:
+                    self.output_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                self.output_queue.put_nowait(outdata.copy())
 
             total_time = time.perf_counter() - start_time
             if flag_vc:
@@ -1111,6 +1432,21 @@ if __name__ == "__main__":
                 self.set_speech_detected_false_at_end_flag = False
 
             print(f"Infer time: {total_time:.2f}")
+
+        def output_audio_callback(self, outdata: np.ndarray, frames, times, status):
+            if status:
+                print(f"Audio output status: {status}", file=sys.stderr, flush=True)
+            try:
+                block = self.output_queue.get_nowait()
+            except queue.Empty:
+                outdata.fill(0)
+                return
+            if block.shape[0] == frames:
+                outdata[:] = block
+                return
+            outdata.fill(0)
+            copy_frames = min(frames, block.shape[0])
+            outdata[:copy_frames] = block[:copy_frames]
 
         def update_devices(self, hostapi_name=None):
             """Get input and output devices."""
@@ -1178,8 +1514,13 @@ if __name__ == "__main__":
     parser.add_argument("--config-path", type=str, default=None, help="Path to the vocoder checkpoint")
     parser.add_argument("--fp16", type=str2bool, nargs="?", const=True, help="Whether to use fp16", default=True)
     parser.add_argument("--gpu", type=int, help="Which GPU id to use", default=0)
+    parser.add_argument("--auto-start", action="store_true", help="Start voice conversion after loading")
+    parser.add_argument("--hidden", action="store_true", help="Keep the GUI hidden while running")
+    parser.add_argument("--ready-file", type=str, default=None, help="Write runtime readiness as JSON")
+    parser.add_argument("--direct-port", type=int, default=0, help="Receive and return mono PCM16 over localhost TCP")
+    parser.add_argument("--direct-sample-rate", type=int, default=48000, help="PCM rate used by direct bridge mode")
     args = parser.parse_args()
-    cuda_target = f"cuda:{args.gpu}" if args.gpu else "cuda" 
+    cuda_target = f"cuda:{args.gpu}" if args.gpu else "cuda"
 
     if torch.cuda.is_available():
         device = torch.device(cuda_target)
